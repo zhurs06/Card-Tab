@@ -2025,7 +2025,7 @@ const HTML_CONTENT = `
                         <option value="google">谷歌</option>
                         <option value="duckduckgo">DuckDuckGo</option>
                     </select>
-                    <input type="text" id="search-input" placeholder="">
+                    <input type="search" id="search-input" name="keyword" placeholder="输入关键词搜索" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
                     <button id="search-button">🔍</button>
                 </div>
             </div>
@@ -2048,7 +2048,7 @@ const HTML_CONTENT = `
                     <line x1="8" y1="11" x2="14" y2="11"></line>
                 </svg>
                 <div class="bookmark-search-dropdown" id="bookmark-search-dropdown">
-                    <input type="text" id="bookmark-search-input" placeholder="搜索书签...">
+                    <input type="search" id="bookmark-search-input" name="bookmark-keyword" placeholder="搜索书签..." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false">
                 </div>
             </div>
         </div>
@@ -2126,7 +2126,7 @@ const HTML_CONTENT = `
         <div id="login-modal" class="login-modal">
             <div class="login-modal-content">
                 <h3>登录</h3>
-                <input type="password" id="login-password" placeholder="请输入密码">
+                <input type="password" id="login-password" placeholder="请输入密码" autocomplete="current-password">
                 <div class="login-modal-buttons">
                     <button class="cancel" onclick="hideLoginModal()">取消</button>
                     <button onclick="performLogin()">确定</button>
@@ -4367,21 +4367,13 @@ const HTML_CONTENT = `
     async function loadWeatherByIP() {
         try {
             console.log('开始IP定位...');
-            const ipRes = await fetch('https://ipapi.co/json/');
-            console.log('IP定位响应状态:', ipRes.status);
-            if (!ipRes.ok) throw new Error('IP定位失败');
-            const ipData = await ipRes.json();
-            console.log('IP定位数据:', ipData);
-            const cityName = ipData.city || ipData.region;
-            console.log('城市名称:', cityName);
-
-            const geoRes = await fetch(WEATHER_API + '/geo?location=' + encodeURIComponent(cityName) + '&number=1');
+            const geoRes = await fetch(WEATHER_API + '/geo?location=auto&number=1');
             console.log('城市查询响应状态:', geoRes.status);
 
             // 检查是否未配置天气服务
             if (geoRes.status === 503) {
                 weatherNotConfigured = true;
-                renderWeatherNotConfigured(cityName);
+                renderWeatherNotConfigured('');
                 return;
             }
 
@@ -4559,7 +4551,7 @@ const HTML_CONTENT = `
                 <button class="weather-modal-close" onclick="closeWeatherModal()">&times;</button>
             </div>
             <div class="weather-search">
-                <input type="text" id="weather-city-input" placeholder="🔍 搜索城市..." oninput="searchWeatherCity(this.value)">
+                <input type="search" id="weather-city-input" name="weather-city" placeholder="🔍 搜索城市..." autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false" oninput="searchWeatherCity(this.value)">
                 <div class="weather-search-results" id="weather-search-results"></div>
             </div>
             <div class="weather-mode-switch">
@@ -4706,6 +4698,9 @@ export default {
       }
 
       // ========== 天气代理 API ==========
+      // 配置了 WEATHER_API_KEY（和风天气）时走和风；未配置时自动走 Open-Meteo 免费接口，无需 Key。
+      // 注意：和风公共域名 api.qweather.com / geoapi.qweather.com 已逐步停服，
+      // 用和风必须同时配置 WEATHER_API_HOST 为你的专属 API Host（形如 xxx.yyy.qweatherapi.com）。
       const normalizeBaseUrl = (raw) => {
         const value = (raw || '').trim();
         if (!value) return null;
@@ -4713,12 +4708,14 @@ export default {
         return withScheme.replace(/\/+$/, '');
       };
 
-      // 公告说明：公共 API 域名将逐步停服，建议改用你的 API Host（形如：xxx.yyy.qweatherapi.com）
-      // - devapi.qweather.com 已于 2026-01-01 停止服务
-      // - GeoAPI 使用 API Host 时需从 /v2/... 变更为 /geo/v2/...
       const qweatherHost = normalizeBaseUrl(env.WEATHER_API_HOST);
       const qweatherApiBase = qweatherHost || 'https://api.qweather.com';
       const qweatherGeoBase = qweatherHost ? `${qweatherApiBase}/geo` : 'https://geoapi.qweather.com';
+      const useQWeather = !!env.WEATHER_API_KEY;
+
+      const jsonResponse = (data, status = 200) => new Response(JSON.stringify(data), {
+        status, headers: { 'Content-Type': 'application/json' }
+      });
 
       const proxyQWeatherJson = async (targetUrl) => {
         const redactedUrl = targetUrl.replace(/([?&]key=)[^&]*/i, '$1***');
@@ -4726,94 +4723,182 @@ export default {
         try {
           res = await fetch(targetUrl);
         } catch (err) {
-          return new Response(JSON.stringify({
-            code: '502',
-            error: 'qweather_fetch_failed',
-            upstreamUrl: redactedUrl,
-            message: String(err)
-          }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+          return jsonResponse({ code: '502', error: 'qweather_fetch_failed', upstreamUrl: redactedUrl, message: String(err) }, 502);
         }
-
-        const contentType = res.headers.get('content-type') || '';
         const text = await res.text();
-
         if (!res.ok) {
-          return new Response(JSON.stringify({
-            code: String(res.status),
-            error: 'qweather_upstream_error',
-            upstreamStatus: res.status,
-            upstreamContentType: contentType,
-            upstreamUrl: redactedUrl,
-            upstreamBody: (text || '').slice(0, 800)
-          }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+          return jsonResponse({ code: String(res.status), error: 'qweather_upstream_error', upstreamStatus: res.status, upstreamUrl: redactedUrl, upstreamBody: (text || '').slice(0, 800) }, 502);
         }
-
         try {
           if (!text) throw new Error('empty response body');
-          const data = JSON.parse(text);
-          return new Response(JSON.stringify(data), { headers: { 'Content-Type': 'application/json' } });
+          return jsonResponse(JSON.parse(text));
         } catch (err) {
-          return new Response(JSON.stringify({
-            code: '502',
-            error: 'qweather_invalid_json',
-            upstreamContentType: contentType,
-            upstreamUrl: redactedUrl,
-            upstreamBody: (text || '').slice(0, 800),
-            message: String(err)
-          }), { status: 502, headers: { 'Content-Type': 'application/json' } });
+          return jsonResponse({ code: '502', error: 'qweather_invalid_json', upstreamUrl: redactedUrl, upstreamBody: (text || '').slice(0, 800), message: String(err) }, 502);
         }
       };
 
-      if (url.pathname === '/api/weather/now') {
-        if (!env.WEATHER_API_KEY) {
-          return new Response(JSON.stringify({ code: '503', error: 'weather_not_configured' }), {
-            status: 503, headers: { 'Content-Type': 'application/json' }
-          });
+      // ---- Open-Meteo（免费、无需 Key）----
+      // WMO 天气代码 -> [和风图标代码, 中文描述]，与前端 WEATHER_ICONS 对应
+      const WMO_MAP = {
+        0: ['100', '晴'], 1: ['101', '多云'], 2: ['101', '多云'], 3: ['104', '阴'],
+        45: ['501', '雾'], 48: ['501', '雾'],
+        51: ['305', '毛毛雨'], 53: ['305', '毛毛雨'], 55: ['306', '小雨'],
+        56: ['313', '冻雨'], 57: ['313', '冻雨'],
+        61: ['305', '小雨'], 63: ['306', '中雨'], 65: ['307', '大雨'],
+        66: ['313', '冻雨'], 67: ['313', '冻雨'],
+        71: ['400', '小雪'], 73: ['401', '中雪'], 75: ['402', '大雪'], 77: ['400', '雪'],
+        80: ['300', '阵雨'], 81: ['306', '中雨'], 82: ['308', '暴雨'],
+        85: ['400', '阵雪'], 86: ['401', '阵雪'],
+        95: ['302', '雷阵雨'], 96: ['304', '雷阵雨伴有冰雹'], 99: ['304', '雷阵雨伴有冰雹']
+      };
+      const windDirText = (deg) => {
+        const dirs = ['北风', '东北风', '东风', '东南风', '南风', '西南风', '西风', '西北风'];
+        return dirs[Math.round(((deg % 360) / 45)) % 8];
+      };
+      const windScaleText = (kmh) => {
+        const limits = [1, 5, 11, 19, 28, 38, 49, 61, 74, 88, 102, 117];
+        for (let i = 0; i < limits.length; i++) if (kmh <= limits[i]) return String(i);
+        return '12';
+      };
+      // location 参数格式： "纬度,经度"（城市搜索和自动定位都用这个格式作 id）
+      const parseLatLon = (v) => {
+        const m = /^(-?\d+(?:\.\d+)?),(-?\d+(?:\.\d+)?)$/.exec((v || '').trim());
+        return m ? { lat: m[1], lon: m[2] } : null;
+      };
+      const fetchOpenMeteo = async (lat, lon) => {
+        const u = 'https://api.open-meteo.com/v1/forecast?latitude=' + lat + '&longitude=' + lon +
+          '&current=temperature_2m,relative_humidity_2m,apparent_temperature,weather_code,wind_speed_10m,wind_direction_10m' +
+          '&daily=weather_code,temperature_2m_max,temperature_2m_min&forecast_days=3&timezone=auto';
+        // 边缘缓存 30 分钟：now 和 3d 共用同一份数据，减少上游请求、避免触发免费额度限流
+        const cache = (typeof caches !== 'undefined' && caches.default) ? caches.default : null;
+        const cacheKey = new Request(u);
+        if (cache) {
+          const hit = await cache.match(cacheKey);
+          if (hit) return await hit.json();
         }
-        const location = url.searchParams.get('location');
-        if (!location) {
-          return new Response(JSON.stringify({ code: '400', error: 'missing location' }), {
-            status: 400, headers: { 'Content-Type': 'application/json' }
-          });
+        const res = await fetch(u);
+        if (!res.ok) throw new Error('open-meteo ' + res.status);
+        const data = await res.json();
+        if (cache) {
+          await cache.put(cacheKey, new Response(JSON.stringify(data), {
+            headers: { 'Content-Type': 'application/json', 'Cache-Control': 'public, max-age=1800' }
+          }));
         }
-        return await proxyQWeatherJson(
-          `${qweatherApiBase}/v7/weather/now?location=${encodeURIComponent(location)}&key=${env.WEATHER_API_KEY}`
-        );
-      }
+        return data;
+      };
 
-      if (url.pathname === '/api/weather/3d') {
-        if (!env.WEATHER_API_KEY) {
-          return new Response(JSON.stringify({ code: '503', error: 'weather_not_configured' }), {
-            status: 503, headers: { 'Content-Type': 'application/json' }
-          });
-        }
+      // Open-Meteo 被限流时的兜底源：wttr.in（免费、无需 Key），转换成与 Open-Meteo 相同的数据形状
+      const WWO_MAP = {
+        113: 0, 116: 1, 119: 2, 122: 3, 143: 45, 176: 80, 179: 85, 182: 56, 185: 56,
+        200: 95, 227: 73, 230: 75, 248: 45, 260: 48, 263: 51, 266: 53, 281: 56, 284: 57,
+        293: 61, 296: 61, 299: 63, 302: 63, 305: 65, 308: 65, 311: 66, 314: 67,
+        317: 71, 320: 73, 323: 71, 326: 71, 329: 73, 332: 73, 335: 75, 338: 75,
+        350: 96, 353: 80, 356: 81, 359: 82, 362: 85, 365: 86, 368: 71, 371: 73,
+        374: 96, 377: 96, 386: 95, 389: 95, 392: 73, 395: 75
+      };
+      const fetchWttr = async (lat, lon) => {
+        const res = await fetch('https://wttr.in/' + lat + ',' + lon + '?format=j1');
+        if (!res.ok) throw new Error('wttr ' + res.status);
+        const data = await res.json();
+        const cur = (data.current_condition || [])[0] || {};
+        const days = (data.weather || []).slice(0, 3);
+        return {
+          current: {
+            temperature_2m: Number(cur.temp_C),
+            apparent_temperature: Number(cur.FeelsLikeC),
+            relative_humidity_2m: Number(cur.humidity),
+            weather_code: WWO_MAP[Number(cur.weatherCode)] ?? 3,
+            wind_speed_10m: Number(cur.windspeedKmph),
+            wind_direction_10m: Number(cur.winddirDegree)
+          },
+          daily: {
+            time: days.map(d => d.date),
+            temperature_2m_max: days.map(d => Number(d.maxtempC)),
+            temperature_2m_min: days.map(d => Number(d.mintempC)),
+            weather_code: days.map(d => WWO_MAP[Number((d.hourly && d.hourly[4] || {}).weatherCode)] ?? 3)
+          }
+        };
+      };
+      const fetchWeatherData = async (lat, lon) => {
+        try { return await fetchOpenMeteo(lat, lon); }
+        catch (e) { return await fetchWttr(lat, lon); }
+      };
+
+      if (url.pathname === '/api/weather/now' || url.pathname === '/api/weather/3d') {
         const location = url.searchParams.get('location');
-        if (!location) {
-          return new Response(JSON.stringify({ code: '400', error: 'missing location' }), {
-            status: 400, headers: { 'Content-Type': 'application/json' }
-          });
+        if (!location) return jsonResponse({ code: '400', error: 'missing location' }, 400);
+        if (useQWeather) {
+          const kind = url.pathname.endsWith('/now') ? 'now' : '3d';
+          return await proxyQWeatherJson(
+            `${qweatherApiBase}/v7/weather/${kind}?location=${encodeURIComponent(location)}&key=${env.WEATHER_API_KEY}`
+          );
         }
-        return await proxyQWeatherJson(
-          `${qweatherApiBase}/v7/weather/3d?location=${encodeURIComponent(location)}&key=${env.WEATHER_API_KEY}`
-        );
+        const ll = parseLatLon(location);
+        if (!ll) return jsonResponse({ code: '400', error: 'bad location' }, 400);
+        try {
+          const data = await fetchWeatherData(ll.lat, ll.lon);
+          if (url.pathname.endsWith('/now')) {
+            const cur = data.current || {};
+            const mapped = WMO_MAP[cur.weather_code] || ['999', '未知'];
+            return jsonResponse({ code: '200', now: {
+              temp: String(Math.round(cur.temperature_2m)),
+              feelsLike: String(Math.round(cur.apparent_temperature)),
+              humidity: String(Math.round(cur.relative_humidity_2m)),
+              icon: mapped[0], text: mapped[1],
+              windDir: windDirText(cur.wind_direction_10m || 0),
+              windScale: windScaleText(cur.wind_speed_10m || 0)
+            }});
+          }
+          const daily = (data.daily && data.daily.time || []).map((date, i) => ({
+            fxDate: date,
+            tempMax: String(Math.round(data.daily.temperature_2m_max[i])),
+            tempMin: String(Math.round(data.daily.temperature_2m_min[i])),
+            iconDay: (WMO_MAP[data.daily.weather_code[i]] || ['999'])[0]
+          }));
+          return jsonResponse({ code: '200', daily });
+        } catch (err) {
+          return jsonResponse({ code: '502', error: 'open_meteo_failed', message: String(err) }, 502);
+        }
       }
 
       if (url.pathname === '/api/weather/geo') {
-        if (!env.WEATHER_API_KEY) {
-          return new Response(JSON.stringify({ code: '503', error: 'weather_not_configured' }), {
-            status: 503, headers: { 'Content-Type': 'application/json' }
-          });
-        }
         const location = url.searchParams.get('location');
         const number = url.searchParams.get('number') || '8';
-        if (!location) {
-          return new Response(JSON.stringify({ code: '400', error: 'missing location' }), {
-            status: 400, headers: { 'Content-Type': 'application/json' }
-          });
+        if (!location) return jsonResponse({ code: '400', error: 'missing location' }, 400);
+        // 自动定位：用 Cloudflare 的 IP 定位（request.cf），拿不到时兜底郑州
+        if (location === 'auto') {
+          const cf = request.cf || {};
+          const lat = cf.latitude || '34.75778';
+          const lon = cf.longitude || '113.64861';
+          const name = cf.city || '郑州';
+          if (useQWeather) {
+            return await proxyQWeatherJson(
+              `${qweatherGeoBase}/v2/city/lookup?location=${encodeURIComponent(lon + ',' + lat)}&key=${env.WEATHER_API_KEY}&number=1`
+            );
+          }
+          return jsonResponse({ code: '200', location: [{ id: lat + ',' + lon, name, adm1: cf.region || '', adm2: name }] });
         }
-        return await proxyQWeatherJson(
-          `${qweatherGeoBase}/v2/city/lookup?location=${encodeURIComponent(location)}&key=${env.WEATHER_API_KEY}&number=${number}`
-        );
+        if (useQWeather) {
+          return await proxyQWeatherJson(
+            `${qweatherGeoBase}/v2/city/lookup?location=${encodeURIComponent(location)}&key=${env.WEATHER_API_KEY}&number=${number}`
+          );
+        }
+        try {
+          const u = 'https://geocoding-api.open-meteo.com/v1/search?name=' + encodeURIComponent(location) +
+            '&count=' + encodeURIComponent(number) + '&language=zh&format=json';
+          const res = await fetch(u);
+          if (!res.ok) throw new Error('geocoding ' + res.status);
+          const data = await res.json();
+          const list = (data.results || []).map(r => ({
+            id: r.latitude + ',' + r.longitude,
+            name: r.name,
+            adm1: r.admin1 || r.country || '',
+            adm2: r.admin2 || r.name
+          }));
+          return jsonResponse({ code: list.length ? '200' : '404', location: list });
+        } catch (err) {
+          return jsonResponse({ code: '502', error: 'geocoding_failed', message: String(err) }, 502);
+        }
       }
 
       if (url.pathname === '/api/getLinks') {
