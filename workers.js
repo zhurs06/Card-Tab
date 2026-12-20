@@ -4,7 +4,7 @@ const HTML_CONTENT = `
 <head>
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
-    <title>Card Tab</title>
+    <title>朱哥书签</title>
     <link rel="icon" href="data:image/svg+xml,<svg xmlns=%22http://www.w3.org/2000/svg%22 viewBox=%220 0 100 100%22><text y=%22.9em%22 font-size=%2280%22>⭐</text></svg>">
     <style>
     /* 全局样式 */
@@ -4819,73 +4819,43 @@ export default {
       if (url.pathname === '/api/getLinks') {
         const userId = url.searchParams.get('userId');
         const authToken = request.headers.get('Authorization');
-        const data = await env.CARD_ORDER.get(userId);
+        if (!userId) return new Response(JSON.stringify({ error: 'missing userId' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
 
-        if (data) {
-            const parsedData = JSON.parse(data);
-
-            // 验证 token
+        const row = await env.CARD_DB.prepare('SELECT data FROM card_data WHERE user_id = ?').bind(userId).first();
+        if (row && row.data) {
+            const parsedData = JSON.parse(row.data);
             if (authToken) {
                 const validation = await validateServerToken(authToken, env);
-                if (!validation.isValid) {
-                    return new Response(JSON.stringify(validation.response), {
-                        status: validation.status,
-                        headers: { 'Content-Type': 'application/json' }
-                    });
-                }
-
-                // Token 有效，返回完整数据
-                return new Response(JSON.stringify(parsedData), {
-                    status: 200,
-                    headers: { 'Content-Type': 'application/json' }
-                });
+                if (!validation.isValid) return new Response(JSON.stringify(validation.response), { status: validation.status, headers: { 'Content-Type': 'application/json' } });
+                return new Response(JSON.stringify(parsedData), { status: 200, headers: { 'Content-Type': 'application/json' } });
             }
 
             // 未提供 token，只返回公开数据
-            const filteredLinks = parsedData.links.filter(link => !link.isPrivate);
+            const allLinks = Array.isArray(parsedData.links) ? parsedData.links : [];
+            const sourceCategories = parsedData.categories || {};
+            const filteredLinks = allLinks.filter(link => !link.isPrivate);
             const filteredCategories = {};
-            Object.keys(parsedData.categories).forEach(category => {
-                filteredCategories[category] = parsedData.categories[category].filter(link => !link.isPrivate);
+            Object.keys(sourceCategories).forEach(category => {
+                filteredCategories[category] = (sourceCategories[category] || []).filter(link => !link.isPrivate);
             });
-
-            return new Response(JSON.stringify({
-                links: filteredLinks,
-                categories: filteredCategories
-            }), {
-                status: 200,
-                headers: { 'Content-Type': 'application/json' }
-            });
+            return new Response(JSON.stringify({ links: filteredLinks, categories: filteredCategories }), { status: 200, headers: { 'Content-Type': 'application/json' } });
         }
-
-        return new Response(JSON.stringify({
-            links: [],
-            categories: {}
-        }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' }
-        });
+        return new Response(JSON.stringify({ links: [], categories: {} }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
 
       if (url.pathname === '/api/saveOrder' && request.method === 'POST') {
         const authToken = request.headers.get('Authorization');
         const validation = await validateServerToken(authToken, env);
-
-        if (!validation.isValid) {
-            return new Response(JSON.stringify(validation.response), {
-                status: validation.status,
-                headers: { 'Content-Type': 'application/json' }
-            });
-        }
+        if (!validation.isValid) return new Response(JSON.stringify(validation.response), { status: validation.status, headers: { 'Content-Type': 'application/json' } });
 
         const { userId, links, categories } = await request.json();
-        await env.CARD_ORDER.put(userId, JSON.stringify({ links, categories }));
-        return new Response(JSON.stringify({
-            success: true,
-            message: '保存成功'
-        }), {
-            status: 200,
-            headers: { 'Content-Type': 'application/json' }
-        });
+        if (!userId || !Array.isArray(links) || !categories || typeof categories !== 'object') {
+            return new Response(JSON.stringify({ success: false, message: '数据格式不正确' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        }
+        const data = JSON.stringify({ links, categories });
+        await env.CARD_DB.prepare(`INSERT INTO card_data (user_id, data, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+          ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP`).bind(userId, data).run();
+        return new Response(JSON.stringify({ success: true, message: '保存成功' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
       }
 
       if (url.pathname === '/api/verifyPassword' && request.method === 'POST') {
@@ -4943,6 +4913,40 @@ export default {
         }
       }
 
+      // 一次性迁移旧 KV 数据到 D1。迁移完成并验证前请保留 CARD_ORDER KV 绑定。
+      if (url.pathname === '/api/migrateKvToD1' && request.method === 'POST') {
+        const authToken = request.headers.get('Authorization');
+        const validation = await validateAdminToken(authToken, env);
+        if (!validation.isValid) return new Response(JSON.stringify(validation.response), { status: validation.status, headers: { 'Content-Type': 'application/json' } });
+        if (!env.CARD_ORDER) return new Response(JSON.stringify({ success: false, message: '未配置旧 KV 绑定 CARD_ORDER' }), { status: 400, headers: { 'Content-Type': 'application/json' } });
+        try {
+          let cursor;
+          let migratedUsers = 0;
+          let migratedBackups = 0;
+          do {
+            const page = await env.CARD_ORDER.list({ limit: 1000, ...(cursor ? { cursor } : {}) });
+            for (const item of page.keys) {
+              const value = await env.CARD_ORDER.get(item.name);
+              if (value === null) continue;
+              if (item.name.startsWith('backup_')) {
+                await env.CARD_DB.prepare(`INSERT OR IGNORE INTO card_backups (backup_id, user_id, data, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)`)
+                  .bind(item.name, 'testUser', value).run();
+                migratedBackups++;
+              } else {
+                await env.CARD_DB.prepare(`INSERT INTO card_data (user_id, data, updated_at) VALUES (?, ?, CURRENT_TIMESTAMP)
+                  ON CONFLICT(user_id) DO UPDATE SET data = excluded.data, updated_at = CURRENT_TIMESTAMP`)
+                  .bind(item.name, value).run();
+                migratedUsers++;
+              }
+            }
+            cursor = page.list_complete ? undefined : page.cursor;
+          } while (cursor);
+          return new Response(JSON.stringify({ success: true, migratedUsers, migratedBackups, message: 'KV 数据迁移完成；请检查网站数据后再解除 KV 绑定。' }), { status: 200, headers: { 'Content-Type': 'application/json' } });
+        } catch (error) {
+          return new Response(JSON.stringify({ success: false, message: 'KV 迁移失败', details: error.message }), { status: 500, headers: { 'Content-Type': 'application/json' } });
+        }
+      }
+
       if (url.pathname === '/api/backupData' && request.method === 'POST') {
         // 🔧 安全修复：添加管理员权限验证
         const authToken = request.headers.get('Authorization');
@@ -4979,60 +4983,25 @@ export default {
 
     async backupData(env, sourceUserId) {
         const MAX_BACKUPS = 10;
-        const sourceData = await env.CARD_ORDER.get(sourceUserId);
-
-        if (sourceData) {
-            try {
-                const currentDate = new Date().toLocaleString('zh-CN', {
-                    timeZone: 'Asia/Shanghai',
-                    year: 'numeric',
-                    month: '2-digit',
-                    day: '2-digit',
-                    hour: '2-digit',
-                    minute: '2-digit',
-                    second: '2-digit',
-                    hour12: false
-                }).replace(/\//g, '-');
-
-                const backupId = `backup_${currentDate}`;
-
-                const backups = await env.CARD_ORDER.list({ prefix: 'backup_' });
-                const backupKeys = backups.keys.map(key => key.name).sort((a, b) => {
-                    const timeA = new Date(a.split('_')[1].replace(/-/g, '/')).getTime();
-                    const timeB = new Date(b.split('_')[1].replace(/-/g, '/')).getTime();
-                    return timeB - timeA;  // 降序排序，最新的在前
-                });
-
-                await env.CARD_ORDER.put(backupId, sourceData);
-
-                const allBackups = [...backupKeys, backupId].sort((a, b) => {
-                    const timeA = new Date(a.split('_')[1].replace(/-/g, '/')).getTime();
-                    const timeB = new Date(b.split('_')[1].replace(/-/g, '/')).getTime();
-                    return timeB - timeA;
-                });
-
-                const backupsToDelete = allBackups.slice(MAX_BACKUPS);
-
-                if (backupsToDelete.length > 0) {
-                    await Promise.all(
-                        backupsToDelete.map(key => env.CARD_ORDER.delete(key))
-                    );
-                }
-
-                return {
-                    success: true,
-                    backupId,
-                    remainingBackups: MAX_BACKUPS,
-                    deletedCount: backupsToDelete.length
-                };
-            } catch (error) {
-                return {
-                    success: false,
-                    error: 'Backup operation failed',
-                    details: error.message
-                };
-            }
+        if (!sourceUserId) return { success: false, error: 'Source user ID is required' };
+        const sourceRow = await env.CARD_DB.prepare('SELECT data FROM card_data WHERE user_id = ?').bind(sourceUserId).first();
+        if (!sourceRow) return { success: false, error: 'Source data not found' };
+        try {
+            const currentDate = new Date().toLocaleString('zh-CN', {
+                timeZone: 'Asia/Shanghai', year: 'numeric', month: '2-digit', day: '2-digit',
+                hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+            }).replace(/\//g, '-');
+            const backupId = `backup_${currentDate}`;
+            const beforeRow = await env.CARD_DB.prepare('SELECT COUNT(*) AS count FROM card_backups WHERE user_id = ?').bind(sourceUserId).first();
+            await env.CARD_DB.prepare('INSERT OR REPLACE INTO card_backups (backup_id, user_id, data, created_at) VALUES (?, ?, ?, CURRENT_TIMESTAMP)')
+                .bind(backupId, sourceUserId, sourceRow.data).run();
+            await env.CARD_DB.prepare(`DELETE FROM card_backups WHERE id NOT IN (
+                SELECT id FROM card_backups WHERE user_id = ? ORDER BY id DESC LIMIT ?
+            ) AND user_id = ?`).bind(sourceUserId, MAX_BACKUPS, sourceUserId).run();
+            const countRow = await env.CARD_DB.prepare('SELECT COUNT(*) AS count FROM card_backups WHERE user_id = ?').bind(sourceUserId).first();
+            return { success: true, backupId, remainingBackups: countRow?.count || 0, deletedCount: Math.max(0, (beforeRow?.count || 0) + 1 - MAX_BACKUPS) };
+        } catch (error) {
+            return { success: false, error: 'Backup operation failed', details: error.message };
         }
-        return { success: false, error: 'Source data not found' };
     }
   };
